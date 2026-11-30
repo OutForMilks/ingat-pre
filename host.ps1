@@ -66,17 +66,26 @@ Write-Host $cloudflared
 
 # 3. Tunnel
 Step "Opening the tunnel"
-Remove-Item $tunnelLog -ErrorAction SilentlyContinue
-$tunnel = Start-Process $cloudflared -ArgumentList "tunnel", "--url", "http://localhost:$port" `
-    -RedirectStandardError $tunnelLog -NoNewWindow -PassThru
+# Cloudflare rate limits quick tunnels (status 429), so wait and try again.
 $url = $null
-$deadline = (Get-Date).AddSeconds(90)
-while (-not $url) {
-    if ($tunnel.HasExited) { throw "cloudflared stopped. See $tunnelLog" }
-    if ((Get-Date) -gt $deadline) { throw "No tunnel URL after 90 seconds. See $tunnelLog" }
-    Start-Sleep -Seconds 1
-    $log = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
-    if ($log -match "https://[a-z0-9]+(-[a-z0-9]+)+\.trycloudflare\.com") { $url = $Matches[0] }
+$maxTries = 10
+for ($try = 1; -not $url; $try++) {
+    Remove-Item $tunnelLog -ErrorAction SilentlyContinue
+    $tunnel = Start-Process $cloudflared -ArgumentList "tunnel", "--url", "http://localhost:$port" `
+        -RedirectStandardError $tunnelLog -NoNewWindow -PassThru
+    $deadline = (Get-Date).AddSeconds(90)
+    while (-not $url -and -not $tunnel.HasExited -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 1
+        $log = Get-Content $tunnelLog -Raw -ErrorAction SilentlyContinue
+        if ($log -match "https://[a-z0-9]+(-[a-z0-9]+)+\.trycloudflare\.com") { $url = $Matches[0] }
+    }
+    if ($url) { break }
+    if (-not $tunnel.HasExited) { Stop-Process -Id $tunnel.Id -Force }
+    $reason = (Get-Content $tunnelLog -ErrorAction SilentlyContinue | Select-Object -Last 1)
+    if ($try -ge $maxTries) { throw "No tunnel after $maxTries tries. Last error: $reason" }
+    $wait = [Math]::Min(30 * $try, 300)
+    Write-Host "Try $try failed ($reason). Retrying in $wait s..." -ForegroundColor Yellow
+    Start-Sleep -Seconds $wait
 }
 Write-Host "Tunnel URL: $url"
 
